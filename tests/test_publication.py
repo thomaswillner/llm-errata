@@ -74,15 +74,19 @@ class ReleaseBindingTests(unittest.TestCase):
     def test_release_checkout_accepts_only_the_declared_tag(self) -> None:
         with bound_publication_repo() as root:
             git(root, "tag", "alias")
-            for tag, expected in (("v0.4.1", EXIT_OK), ("alias", EXIT_FAIL)):
-                with self.subTest(tag=tag):
-                    result = check_tag(root, tag)
-                    self.assertEqual(result.returncode, expected, result.stdout)
+            release = check_tag(root, "v0.4.1")
+            self.assertEqual(release.returncode, EXIT_OK, release.stdout)
+            alias = check_tag(root, "alias")
+            self.assertEqual(alias.returncode, EXIT_FAIL, alias.stdout)
+            self.assertIn("expected the declared version tag", alias.stdout)
 
     def test_missing_tag_is_rejected(self) -> None:
         with bound_publication_repo() as root:
             git(root, "tag", "-d", "v0.4.1")
             self.assert_rejected(root, "release binding: frozen tag")
+            explicit = check_tag(root, "v0.4.1")
+            self.assertEqual(explicit.returncode, EXIT_INCONCLUSIVE, explicit.stdout)
+            self.assertIn("[INCONCLUSIVE] release tag: v0.4.1 does not exist", explicit.stdout)
 
     def test_retargeted_tag_with_identical_tree_is_rejected(self) -> None:
         with bound_publication_repo() as root:
@@ -113,7 +117,10 @@ class ReleaseBindingTests(unittest.TestCase):
             path.write_bytes(path.read_bytes() + b"\n# changed\n")
             git(root, "commit", "-qam", "changed runtime")
             self.assert_rejected(root, "runtime surface differs from reviewed source")
-            git(root, "restore", "--source=v0.4.1", "--", "prototype/controller.py")
+            git(
+                root, "restore", "--source=v0.4.1", "--staged", "--worktree",
+                "--", "prototype/controller.py",
+            )
             self.assert_rejected(root, "release binding: runtime")
 
     def test_staged_changes_cannot_hide_behind_restored_worktree(self) -> None:

@@ -507,6 +507,13 @@ def main() -> int:
         print(f"[INCONCLUSIVE] active publication manifest: {exc}")
         return 2
 
+    # A missing explicit tag is inconclusive, even though normal CI must fail.
+    if tag is not None:
+        status, message = _validate_tag(tag)
+        if status:
+            print(message)
+            return status
+
     failures = validate_manifest(payload)
     if failures:
         for failure in failures:
@@ -517,10 +524,7 @@ def main() -> int:
     print("[PASS] offline manifest consistency: local schema, target, licence, and evidence boundaries align")
     print("[UNVERIFIED] remote GitHub surfaces were not verified by this offline checker")
     if tag is not None:
-        status, message = _validate_tag(tag)
         print(message)
-        if status:
-            return status
     if require_remote:
         print("[INCONCLUSIVE] remote publication state requires a fresh GitHub inventory receipt")
         return 2
