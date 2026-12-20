@@ -1,0 +1,57 @@
+name: lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - name: Install hash-pinned Ruff for Linux x86-64
+        run: |
+          python -I -m pip install --force-reinstall --only-binary=:all: --require-hashes -r /dev/stdin <<'EOF'
+          ruff==0.15.12 --hash=sha256:83b2f4f2f3b1026b5fb449b467d9264bf22067b600f7b6f41fc5958909f449d0
+          EOF
+      - name: Configure correctness rules outside the frozen source tree
+        run: |
+          mkdir -p "$RUNNER_TEMP/config/ruff"
+          echo 'lint.select = ["E9", "F63", "F7", "F82"]' > "$RUNNER_TEMP/config/ruff/ruff.toml"
+          echo "XDG_CONFIG_HOME=$RUNNER_TEMP/config" >> "$GITHUB_ENV"
+      - name: Check Python correctness
+        run: ruff check . --extend-exclude lint-canary
+      - name: Enforce correctness even with nested configuration or ignored files
+        run: ruff check . --isolated --no-respect-gitignore --select E9,F63,F7,F82 --extend-exclude lint-canary
+      - name: Report default diagnostics on the frozen code
+        run: ruff check . --isolated --extend-exclude lint-canary --statistics || test "$?" -eq 1
+      - run: "! ruff check lint-canary/bad.py"
+      - name: Verify the deliberate undefined name
+        run: |
+          rc=0
+          ruff check --isolated --output-format json lint-canary/bad.py > "$RUNNER_TEMP/canary.json" || rc=$?
+          test "$rc" -eq 1
+          python -I - "$RUNNER_TEMP/canary.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          (issue,) = json.loads(Path(sys.argv[1]).read_text())
+          if (
+              issue["code"] != "F821"
+              or issue["message"] != "Undefined name `lint_canary_missing`"
+              or Path(issue["filename"]) != Path("lint-canary/bad.py").resolve()
+          ):
+              raise SystemExit(f"Unexpected Ruff diagnostic: {issue}")
+          print(issue["code"], issue["message"])
+          PY
