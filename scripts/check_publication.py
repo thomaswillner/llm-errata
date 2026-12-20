@@ -25,6 +25,17 @@ ALLOWED_PACKAGING_PATHS = {
     "spec/adapter-conformance.json",
 }
 
+# Published annotated tag object, including its release commit identity.
+FROZEN_TAG_OBJECT = "1dbfd63aac9620c06786f2302c539233bc9bac7f"
+# These exact development paths must never be treated as release packaging.
+POST_RELEASE_PATHS = {
+    ".claude/settings.json",
+    ".github/workflows/lint.yml",
+    "lint-canary/bad.py",
+    "scripts/check_publication.py",
+    "tests/test_publication.py",
+}
+
 ROOT_KEYS = {
     "schema_version", "review_target", "release_binding", "license",
     "historical_surfaces", "surfaces",
@@ -311,6 +322,56 @@ def _validate_append_only_history(payload: dict[str, object]) -> list[str]:
     return failures
 
 
+def _validate_release_binding(target: dict[str, str], tag: str) -> list[str]:
+    """Check the frozen release separately from subsequent maintenance."""
+
+    ref = _git("show-ref", "--verify", "--hash", f"refs/tags/{tag}")
+    if ref.returncode != 0:
+        return ["release binding: frozen tag is unavailable"]
+    release = ref.stdout.strip()
+    commit = target["commit"]
+    diff = ("diff", "--no-renames", "--name-only", "-z")
+    packaged = _git(*diff, commit, release, "--")
+    if packaged.returncode or (
+        set(packaged.stdout.split("\0")) - {""} != ALLOWED_PACKAGING_PATHS
+    ):
+        return ["release binding: packaging delta must match the declared paths"]
+    if release != FROZEN_TAG_OBJECT:
+        return ["release binding: frozen tag identity changed"]
+    if (
+        _git("merge-base", "--is-ancestor", commit, release).returncode
+        or _git("merge-base", "--is-ancestor", release, "HEAD").returncode
+    ):
+        return ["release binding: expected review target, release, then HEAD"]
+
+    # An append-only update may add public records, but cannot rebind the source.
+    shown = _git("show", f"{release}:publication/active-surfaces.json")
+    try:
+        frozen = json.loads(shown.stdout)
+    except json.JSONDecodeError:
+        return ["release binding: frozen manifest is unreadable"]
+    if (
+        shown.returncode
+        or not isinstance(frozen, dict)
+        or frozen.get("review_target") != target
+    ):
+        return ["release binding: review target differs from the frozen manifest"]
+
+    # A restored worktree can mask changes in the index or in HEAD.
+    for changes in (
+        _git(*diff, release, "HEAD", "--"),
+        _git(*diff, "--cached", release, "--"),
+        _git(*diff, release, "--"),
+        _git("ls-files", "--others", "--exclude-standard", "-z"),
+    ):
+        if changes.returncode:
+            return ["release binding: runtime changes cannot be inspected"]
+        paths = set(changes.stdout.split("\0")) - {""}
+        if paths - POST_RELEASE_PATHS - {"publication/active-surfaces.json"}:
+            return ["release binding: runtime contains changes outside maintenance"]
+    return []
+
+
 def validate_manifest(payload: object) -> list[str]:
     failures: list[str] = []
     if not isinstance(payload, dict) or set(payload) != ROOT_KEYS:
@@ -412,20 +473,15 @@ def validate_manifest(payload: object) -> list[str]:
                 failures.append("review target: runtime surface differs from reviewed source")
         except OSError as error:
             failures.append(f"review target: {error}")
-        changed = _git("diff", "--name-only", commit)
-        untracked = _git("ls-files", "--others", "--exclude-standard")
-        if changed.returncode != 0 or untracked.returncode != 0:
-            failures.append("release binding: packaging delta cannot be inspected")
-        elif (
-            set(changed.stdout.splitlines()) | set(untracked.stdout.splitlines())
-        ) - ALLOWED_PACKAGING_PATHS:
-            failures.append("release binding: runtime contains non-packaging changes after review target")
+        failures.extend(_validate_release_binding(target, f"v{version}"))
     return failures
 
 
 def _validate_tag(tag: str) -> tuple[int, str]:
     if not (ROOT / ".git").exists():
         return 2, "[INCONCLUSIVE] release tag: Git metadata is unavailable"
+    if tag != "v" + (ROOT / "VERSION").read_text(encoding="utf-8").strip():
+        return 1, "[FAIL] release tag: expected the declared version tag"
     resolved = _git("rev-parse", f"refs/tags/{tag}^{{commit}}")
     if resolved.returncode != 0:
         return 2, f"[INCONCLUSIVE] release tag: {tag} does not exist"
@@ -451,6 +507,13 @@ def main() -> int:
         print(f"[INCONCLUSIVE] active publication manifest: {exc}")
         return 2
 
+    # A missing explicit tag is inconclusive, even though normal CI must fail.
+    if tag is not None:
+        status, message = _validate_tag(tag)
+        if status:
+            print(message)
+            return status
+
     failures = validate_manifest(payload)
     if failures:
         for failure in failures:
@@ -461,10 +524,7 @@ def main() -> int:
     print("[PASS] offline manifest consistency: local schema, target, licence, and evidence boundaries align")
     print("[UNVERIFIED] remote GitHub surfaces were not verified by this offline checker")
     if tag is not None:
-        status, message = _validate_tag(tag)
         print(message)
-        if status:
-            return status
     if require_remote:
         print("[INCONCLUSIVE] remote publication state requires a fresh GitHub inventory receipt")
         return 2
