@@ -86,7 +86,14 @@ class ReleaseBindingTests(unittest.TestCase):
             self.assert_rejected(root, "release binding: frozen tag")
             explicit = check_tag(root, "v0.4.1")
             self.assertEqual(explicit.returncode, EXIT_INCONCLUSIVE, explicit.stdout)
-            self.assertIn("[INCONCLUSIVE] release tag: v0.4.1 does not exist", explicit.stdout)
+            self.assertIn(
+                "[INCONCLUSIVE] release tag: v0.4.1 does not exist", explicit.stdout
+            )
+
+    def test_rewritten_annotation_on_same_commit_is_rejected(self) -> None:
+        with bound_publication_repo() as root:
+            git(root, "tag", "-fa", "v0.4.1", "-m", "changed annotation")
+            self.assert_rejected(root, "release binding: frozen tag identity changed")
 
     def test_retargeted_tag_with_identical_tree_is_rejected(self) -> None:
         with bound_publication_repo() as root:
@@ -217,6 +224,14 @@ class PublicationGuardRejectsDrift(unittest.TestCase):
                 "7e0d6c88c1ca3a87743ac70ba2a3dfea0b350d112d2d3c59a3c6cbb537568f12",
             ),
             "review target",
+        )
+
+    def test_review_target_must_match_the_frozen_manifest(self) -> None:
+        def mutate(payload: dict[str, object]) -> None:
+            payload["review_target"]["surface_digest"] = "0" * 64
+
+        self._assert_history_mutation_is_rejected(
+            mutate, "release binding: review target differs from the frozen manifest"
         )
 
     def test_surface_must_bind_canonical_commit_and_digest(self) -> None:
